@@ -1,0 +1,765 @@
+#!/usr/bin/env python3
+"""kb - Werkzeug der Wissensbasis "Genetischer Code".
+
+Nur Python-Standardbibliothek. Einzige Schnittstelle zu Manifest und Suchindex.
+Ausgaben sind gedeckelt: Trefferlisten zeigen ID, Einzeiler und Pfad, Details holt `kb show`.
+"""
+import argparse
+import hashlib
+import itertools
+import json
+import os
+import re
+import sqlite3
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+RAW, FULL, PAPERS, CLAIMS = ROOT / "raw", ROOT / "fulltext", ROOT / "papers", ROOT / "claims"
+VOCAB, TOPICS, BUILD, EVAL = ROOT / "vocab", ROOT / "topics", ROOT / "build", ROOT / "eval"
+MANIFEST = ROOT / "manifest.jsonl"
+FINDINGS = ROOT / "findings.jsonl"
+DB = BUILD / "kb.sqlite"
+SCHEMA_VERSION = 1
+
+ACCESS = {"fulltext_structured", "fulltext_pdf", "abstract_only", "secondary_only"}
+STATUS = {"peer_reviewed", "preprint", "book", "thesis", "other"}
+EVIDENCE = {"experiment", "genome_analysis", "simulation", "theory", "review_statement", "own_replication"}
+ORIGIN = {"own_result", "cited"}
+LEVEL = {"code_property", "present_day_selection", "historical_cause", "background"}
+SETTING = {"in_vitro", "in_vivo", "in_silico", "theoretical", "not_applicable"}
+ERA = {"prebiotic", "pre_LUCA", "present_day", "era_independent", "unspecified"}
+STANCE = {"supports", "contradicts", "qualifies", "replicates", "fails_to_replicate"}
+DIRECTION = {"supports", "weakens", "neutral"}
+CARD_REQUIRED = ["id", "title", "authors", "year", "venue", "doi", "status", "access",
+                 "one_liner", "extracted_by", "schema_version"]
+CLAIM_REQUIRED = ["claim_id", "statement", "source_id", "locator", "quote", "evidence_type",
+                  "claim_origin", "level", "scope", "topics", "entities", "extracted_by",
+                  "schema_version"]
+ID_RE = re.compile(r"^[a-z][a-z0-9]*-\d{4}[a-z]?-[a-z0-9]+$")
+CLAIM_ID_RE = re.compile(r"^(?P<src>[a-z0-9-]+)#c\d{3,}$")
+
+
+# ---------- Hilfen ----------
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_jsonl(path):
+    """Liefert (zeilennummer, objekt | None, fehlertext | None)."""
+    out = []
+    if not path.exists():
+        return out
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            try:
+                out.append((n, json.loads(line), None))
+            except json.JSONDecodeError as e:
+                out.append((n, None, str(e)))
+    return out
+
+
+def read_tsv(path):
+    rows = []
+    if not path.exists():
+        return rows
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.strip() or line.startswith("#"):
+                continue
+            rows.append([c.strip() for c in line.split("\t")])
+    return rows
+
+
+def vocab_ids(name):
+    return {r[0] for r in read_tsv(VOCAB / name)}
+
+
+def load_aliases():
+    """aliases.tsv: kanonischer Begriff <TAB> Alias; Alias; ... -> Gruppen von Synonymen."""
+    groups = []
+    for r in read_tsv(VOCAB / "aliases.tsv"):
+        terms = [r[0]] + [a.strip() for a in (r[1].split(";") if len(r) > 1 else []) if a.strip()]
+        groups.append(terms)
+    return groups
+
+
+def parse_card(path):
+    """Frontmatter zwischen '---'-Zeilen: flache 'key: value'-Paare, Listen als [a, b]."""
+    text = path.read_text(encoding="utf-8")
+    meta, body = {}, text
+    if text.startswith("---"):
+        parts = text.split("\n---", 1)
+        if len(parts) == 2:
+            body = parts[1].lstrip("-\n")
+            for line in parts[0].splitlines()[1:]:
+                if ":" not in line or line.lstrip().startswith("#"):
+                    continue
+                k, v = line.split(":", 1)
+                v = v.strip()
+                if v.startswith("[") and v.endswith("]"):
+                    v = [x.strip().strip("'\"") for x in v[1:-1].split(",") if x.strip()]
+                else:
+                    v = v.strip("'\"")
+                meta[k.strip()] = v
+    return meta, body
+
+
+def norm(s):
+    """Normalisierung für den wörtlichen Zitatabgleich: Silbentrennung, Leerraum, Typografie."""
+    s = s.replace("­", "")
+    s = re.sub(r"\[\[Seite \d+\]\]", " ", s)
+    s = re.sub(r"(\w)-\s*\n\s*(\w)", r"\1\2", s)
+    s = s.translate(str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"',
+                                   "–": "-", "—": "-", "ﬁ": "fi", "ﬂ": "fl"}))
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def all_claims():
+    """Alle gültig lesbaren Claims; ersetzte (supersedes) werden markiert."""
+    claims = []
+    for path in sorted(CLAIMS.glob("*.jsonl")):
+        for n, obj, err in read_jsonl(path):
+            if obj is not None:
+                obj["_path"] = f"{path.relative_to(ROOT)}:{n}"
+                claims.append(obj)
+    dead = {c.get("supersedes") for c in claims if c.get("supersedes")}
+    for c in claims:
+        c["_superseded"] = c.get("claim_id") in dead
+    return claims
+
+
+def live_claims():
+    return [c for c in all_claims() if not c["_superseded"]]
+
+
+def manifest():
+    return {o["id"]: o for _, o, _ in read_jsonl(MANIFEST) if o}
+
+
+def write_manifest(entries):
+    with open(MANIFEST, "w", encoding="utf-8") as f:
+        for k in sorted(entries):
+            f.write(json.dumps(entries[k], ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def short(s, n=160):
+    s = re.sub(r"\s+", " ", str(s))
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def scope_str(c):
+    sc = c.get("scope") or {}
+    return f"{sc.get('system', '?')} | {sc.get('setting', '?')} | {sc.get('era', '?')}"
+
+
+def claim_line(c):
+    val = f" [{c['value']} {c.get('unit', '')}]".rstrip() if c.get("value") not in (None, "") else ""
+    return (f"{c['claim_id']}  ({c.get('evidence_type')}, {c.get('level')}, {scope_str(c)})\n"
+            f"    {short(c.get('statement', ''), 220)}{val}\n    Fundstelle: {c.get('locator')}")
+
+
+# ---------- validate ----------
+
+def validate(paths=None):
+    errors, warnings = [], []
+    man = manifest()
+    topics_v, entities_v, hypo_v = vocab_ids("topics.tsv"), vocab_ids("entities.tsv"), vocab_ids("hypotheses.tsv")
+
+    seen_doi = {}
+    cards = {}
+    for path in sorted(PAPERS.glob("*.md")):
+        meta, _ = parse_card(path)
+        rel = path.relative_to(ROOT)
+        cid = meta.get("id", "")
+        cards[cid] = meta
+        for k in CARD_REQUIRED:
+            if meta.get(k) in (None, "", []):
+                errors.append(f"{rel}: Pflichtfeld '{k}' fehlt")
+        if cid != path.stem:
+            errors.append(f"{rel}: id '{cid}' passt nicht zum Dateinamen")
+        if cid and not ID_RE.match(cid):
+            errors.append(f"{rel}: id '{cid}' hat nicht die Form erstautor-jahr-kurzwort")
+        if meta.get("access") and meta["access"] not in ACCESS:
+            errors.append(f"{rel}: access '{meta['access']}' unbekannt")
+        if meta.get("status") and meta["status"] not in STATUS:
+            errors.append(f"{rel}: status '{meta['status']}' unbekannt")
+        doi = str(meta.get("doi", "")).lower()
+        if doi and doi != "none":
+            if doi in seen_doi:
+                errors.append(f"{rel}: DOI {doi} doppelt (auch in {seen_doi[doi]})")
+            seen_doi[doi] = rel
+        if cid and cid not in man:
+            errors.append(f"{rel}: kein Manifest-Eintrag (./kb add {cid} ...)")
+        for t in meta.get("topics", []) if isinstance(meta.get("topics"), list) else []:
+            if t not in topics_v:
+                errors.append(f"{rel}: topic '{t}' nicht in vocab/topics.tsv")
+
+    for mid, m in man.items():
+        for key, hkey in (("raw", "raw_sha256"), ("fulltext", "fulltext_sha256")):
+            p = m.get(key)
+            if p:
+                fp = ROOT / p
+                if not fp.exists():
+                    errors.append(f"manifest {mid}: Datei {p} fehlt")
+                elif m.get(hkey) and sha256(fp) != m[hkey]:
+                    errors.append(f"manifest {mid}: {p} wurde verändert (Hash weicht ab). "
+                                  f"Rohquellen sind unveränderlich; bei neuem Konvertat ./kb add {mid} erneut ausführen")
+
+    claims = all_claims()
+    ids = Counter(c.get("claim_id") for c in claims)
+    known = set(ids)
+    fulltext_cache = {}
+    for path in sorted(CLAIMS.glob("*.jsonl")):
+        rel = path.relative_to(ROOT)
+        for n, obj, err in read_jsonl(path):
+            where = f"{rel}:{n}"
+            if err:
+                errors.append(f"{where}: kein gültiges JSON ({err})")
+                continue
+            c = obj
+            for k in CLAIM_REQUIRED:
+                if c.get(k) in (None, "", [], {}):
+                    errors.append(f"{where}: Pflichtfeld '{k}' fehlt")
+            cid = c.get("claim_id", "")
+            m = CLAIM_ID_RE.match(cid)
+            if not m:
+                errors.append(f"{where}: claim_id '{cid}' hat nicht die Form <id>#c001")
+            elif m.group("src") != path.stem or c.get("source_id") != path.stem:
+                errors.append(f"{where}: claim_id/source_id passen nicht zur Datei {path.stem}")
+            if ids[cid] > 1:
+                errors.append(f"{where}: claim_id '{cid}' mehrfach vergeben")
+            if path.stem not in cards:
+                errors.append(f"{where}: keine Karte papers/{path.stem}.md")
+            for field, allowed in (("evidence_type", EVIDENCE), ("claim_origin", ORIGIN), ("level", LEVEL)):
+                if c.get(field) and c[field] not in allowed:
+                    errors.append(f"{where}: {field} '{c[field]}' unbekannt")
+            sc = c.get("scope") or {}
+            if not isinstance(sc, dict) or not sc.get("system"):
+                errors.append(f"{where}: scope.system fehlt")
+            else:
+                if sc.get("setting") not in SETTING:
+                    errors.append(f"{where}: scope.setting '{sc.get('setting')}' unbekannt")
+                if sc.get("era") not in ERA:
+                    errors.append(f"{where}: scope.era '{sc.get('era')}' unbekannt")
+            for t in c.get("topics") or []:
+                if t not in topics_v:
+                    errors.append(f"{where}: topic '{t}' nicht in vocab/topics.tsv")
+            for e in c.get("entities") or []:
+                if e not in entities_v:
+                    errors.append(f"{where}: entity '{e}' nicht in vocab/entities.tsv")
+            if c.get("stance"):
+                if c["stance"] not in STANCE:
+                    errors.append(f"{where}: stance '{c['stance']}' unbekannt")
+                if not c.get("target_id"):
+                    errors.append(f"{where}: stance ohne target_id")
+            for ref in ("target_id", "supersedes"):
+                if c.get(ref) and c[ref] not in known:
+                    errors.append(f"{where}: {ref} '{c[ref]}' existiert nicht")
+            for b in c.get("bears_on") or []:
+                if not isinstance(b, dict) or b.get("hypothesis") not in hypo_v:
+                    errors.append(f"{where}: bears_on.hypothesis '{b.get('hypothesis') if isinstance(b, dict) else b}' nicht in vocab/hypotheses.tsv")
+                elif b.get("direction") not in DIRECTION:
+                    errors.append(f"{where}: bears_on.direction '{b.get('direction')}' unbekannt")
+            if c.get("value") not in (None, ""):
+                if not re.search(r"\d", str(c.get("locator", ""))):
+                    errors.append(f"{where}: Zahl ohne genaue Fundstelle (Seite, Tabelle oder Abbildung mit Nummer)")
+                if not c.get("verified_by"):
+                    warnings.append(f"{where}: Zahl noch nicht an der PDF-Seite gegengelesen (verified_by fehlt)")
+            if c.get("evidence_type") != "own_replication" and c.get("quote"):
+                src = path.stem
+                if src not in fulltext_cache:
+                    fp = FULL / f"{src}.md"
+                    fulltext_cache[src] = norm(fp.read_text(encoding="utf-8")) if fp.exists() else None
+                ft = fulltext_cache[src]
+                if ft is None:
+                    acc = cards.get(src, {}).get("access")
+                    if acc in ("fulltext_structured", "fulltext_pdf"):
+                        errors.append(f"{where}: fulltext/{src}.md fehlt, Zitat nicht prüfbar")
+                elif norm(c["quote"]) not in ft:
+                    errors.append(f"{where}: quote steht nicht wörtlich im Volltext: \"{short(c['quote'], 80)}\"")
+            if len(str(c.get("statement", ""))) > 400:
+                warnings.append(f"{where}: statement länger als 400 Zeichen; ein Claim ist ein Satz")
+
+    for path in sorted(TOPICS.glob("*.md")):
+        body = path.read_text(encoding="utf-8")
+        for ref in set(re.findall(r"[a-z0-9-]+#c\d{3,}", body)):
+            if ref not in known:
+                errors.append(f"{path.relative_to(ROOT)}: zitiert unbekannten Claim {ref}")
+        if not re.search(r"#c\d{3,}", body):
+            warnings.append(f"{path.relative_to(ROOT)}: Themenseite zitiert keine Claim-ID")
+
+    for n, obj, err in read_jsonl(FINDINGS):
+        if err:
+            errors.append(f"findings.jsonl:{n}: kein gültiges JSON")
+        elif not all(obj.get(k) for k in ("finding_id", "date", "kind", "statement", "novelty_check", "confidence")):
+            errors.append(f"findings.jsonl:{n}: Pflichtfeld fehlt (finding_id, date, kind, statement, novelty_check, confidence)")
+    return errors, warnings
+
+
+def cmd_validate(a):
+    errors, warnings = validate()
+    for w in warnings[:30]:
+        print("WARNUNG", w)
+    for e in errors[:60]:
+        print("FEHLER ", e, file=sys.stderr if a.hook else sys.stdout)
+    if len(errors) > 60:
+        print(f"… und {len(errors) - 60} weitere Fehler")
+    print(f"{len(errors)} Fehler, {len(warnings)} Warnungen")
+    if errors:
+        sys.exit(2 if a.hook else 1)
+
+
+# ---------- add (Manifest) ----------
+
+def cmd_add(a):
+    if not ID_RE.match(a.id):
+        sys.exit(f"id '{a.id}' hat nicht die Form erstautor-jahr-kurzwort")
+    man = manifest()
+    e = man.get(a.id, {"id": a.id})
+    if a.raw:
+        p = (ROOT / a.raw).resolve()
+        if not p.exists() or RAW not in p.parents:
+            sys.exit(f"{a.raw} liegt nicht unter raw/ oder fehlt")
+        h = sha256(p)
+        if e.get("raw_sha256") and e["raw_sha256"] != h:
+            sys.exit("Rohquelle hat einen anderen Hash als im Manifest. Rohquellen werden nie überschrieben.")
+        for other in man.values():
+            if other["id"] != a.id and other.get("raw_sha256") == h:
+                sys.exit(f"Dieselbe Rohdatei ist schon als {other['id']} erfasst.")
+        e["raw"], e["raw_sha256"] = str(p.relative_to(ROOT)), h
+    ft = FULL / f"{a.id}.md"
+    if ft.exists():
+        e["fulltext"], e["fulltext_sha256"] = str(ft.relative_to(ROOT)), sha256(ft)
+    for k in ("doi", "pmid", "access", "retraction"):
+        v = getattr(a, k)
+        if v:
+            e[k] = v.lower() if k == "doi" else v
+    if e.get("doi") and e["doi"] != "none":
+        for other in man.values():
+            if other["id"] != a.id and other.get("doi") == e["doi"]:
+                sys.exit(f"DOI {e['doi']} ist schon als {other['id']} erfasst.")
+    if e.get("access") and e["access"] not in ACCESS:
+        sys.exit(f"access muss eines von {sorted(ACCESS)} sein")
+    e.setdefault("added", a.date or "")
+    e["schema_version"] = SCHEMA_VERSION
+    man[a.id] = e
+    write_manifest(man)
+    print(f"Manifest: {a.id} gespeichert ({'mit' if e.get('fulltext') else 'ohne'} Volltext)")
+
+
+def cmd_convert(a):
+    """Einfacher Konverter: Text mit Seitenvorschub (pdftotext -layout) -> fulltext/<id>.md mit Seitenmarken."""
+    src = Path(a.textfile)
+    text = src.read_text(encoding="utf-8", errors="replace")
+    pages = text.split("\f")
+    out = [f"<!-- Konvertat von {src.name}. Suchhilfe, kein Beleg. Zitiert wird das Original. -->"]
+    for i, page in enumerate(pages, 1):
+        if not page.strip():
+            continue
+        label = f"[[Seite {i}]]" if a.first_page is None else f"[[Seite {i}]] (Druckseite {a.first_page + i - 1})"
+        out.append(f"\n{label}\n\n{page.rstrip()}")
+    FULL.mkdir(exist_ok=True)
+    target = FULL / f"{a.id}.md"
+    target.write_text("\n".join(out) + "\n", encoding="utf-8")
+    print(f"{target.relative_to(ROOT)} geschrieben ({len(pages)} Seiten). Danach: ./kb add {a.id} --raw raw/...")
+
+
+# ---------- build / find ----------
+
+def chunk_fulltext(text, size=1400):
+    page, buf, start = 0, [], 0
+    for para in re.split(r"\n\s*\n", text):
+        m = re.match(r"\s*\[\[Seite (\d+)\]\]", para)
+        if m:
+            if buf:
+                yield start, "\n".join(buf)
+                buf = []
+            page = int(m.group(1))
+            continue
+        if not buf:
+            start = page
+        buf.append(para.strip())
+        if sum(len(b) for b in buf) >= size:
+            yield start, "\n".join(buf)
+            buf = []
+    if buf:
+        yield start, "\n".join(buf)
+
+
+def build(quiet=False):
+    BUILD.mkdir(exist_ok=True)
+    con = sqlite3.connect(DB)
+    con.executescript("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(
+            kind UNINDEXED, ref UNINDEXED, source_id UNINDEXED, path UNINDEXED, title, text,
+            tokenize='porter unicode61 remove_diacritics 2');
+        CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY, sig TEXT);
+    """)
+    files = [(p, "card") for p in PAPERS.glob("*.md")] + [(p, "claims") for p in CLAIMS.glob("*.jsonl")] + \
+            [(p, "fulltext") for p in FULL.glob("*.md")] + [(p, "topic") for p in TOPICS.glob("*.md")]
+    old = dict(con.execute("SELECT path, sig FROM files"))
+    current, changed = set(), 0
+    for p, kind in files:
+        rel = str(p.relative_to(ROOT))
+        current.add(rel)
+        st = p.stat()
+        sig = f"{st.st_size}:{st.st_mtime_ns}"
+        if old.get(rel) == sig:
+            continue
+        changed += 1
+        con.execute("DELETE FROM docs WHERE path = ?", (rel,))
+        if kind == "card":
+            meta, body = parse_card(p)
+            con.execute("INSERT INTO docs VALUES (?,?,?,?,?,?)", ("card", p.stem, p.stem, rel,
+                        str(meta.get("title", "")), f"{meta.get('one_liner', '')}\n{meta.get('authors', '')}\n{body}"))
+        elif kind == "topic":
+            con.execute("INSERT INTO docs VALUES (?,?,?,?,?,?)", ("topic", p.stem, "", rel, p.stem, p.read_text(encoding="utf-8")))
+        elif kind == "claims":
+            for n, c, err in read_jsonl(p):
+                if c:
+                    con.execute("INSERT INTO docs VALUES (?,?,?,?,?,?)", ("claim", c.get("claim_id", ""), p.stem, rel,
+                                c.get("statement", ""), " ".join([c.get("quote", ""), " ".join(c.get("topics") or []),
+                                                                 " ".join(c.get("entities") or []), str(c.get("note", ""))])))
+        else:
+            for page, chunk in chunk_fulltext(p.read_text(encoding="utf-8")):
+                con.execute("INSERT INTO docs VALUES (?,?,?,?,?,?)", ("fulltext", f"{p.stem} S.{page}", p.stem, rel, "", chunk))
+        con.execute("INSERT OR REPLACE INTO files VALUES (?,?)", (rel, sig))
+    for rel in set(old) - current:
+        con.execute("DELETE FROM docs WHERE path = ?", (rel,))
+        con.execute("DELETE FROM files WHERE path = ?", (rel,))
+        changed += 1
+    con.commit()
+    con.close()
+    write_status()
+    if not quiet:
+        print(f"build/: {changed} Datei(en) neu indiziert, {len(current)} im Index")
+
+
+def fts_query(q):
+    groups = load_aliases()
+    parts = []
+    for term in re.findall(r'"[^"]+"|\S+', q):
+        t = term.strip('"')
+        variants = {t}
+        for g in groups:
+            if t.lower() in (x.lower() for x in g):
+                variants.update(g)
+        parts.append("(" + " OR ".join('"' + v.replace('"', "") + '"' for v in sorted(variants)) + ")")
+    return " AND ".join(parts), " OR ".join(parts)
+
+
+def search(q, kinds=None, limit=10):
+    build(quiet=True)
+    con = sqlite3.connect(DB)
+    strict, loose = fts_query(q)
+    rows = []
+    for query in (strict, loose):
+        sql = ("SELECT kind, ref, source_id, path, title, snippet(docs, 5, '»', '«', ' … ', 24), bm25(docs, 0, 0, 0, 0, 4.0, 1.0) "
+               "FROM docs WHERE docs MATCH ?")
+        params = [query]
+        if kinds:
+            sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+            params += kinds
+        sql += " ORDER BY 7 LIMIT ?"
+        params.append(limit)
+        try:
+            rows = con.execute(sql, params).fetchall()
+        except sqlite3.OperationalError as e:
+            sys.exit(f"Suchausdruck nicht lesbar: {e}")
+        if rows:
+            break
+    con.close()
+    return rows
+
+
+def cmd_find(a):
+    kinds = a.kind.split(",") if a.kind else None
+    rows = search(" ".join(a.query), kinds, a.limit)
+    if not rows:
+        print("Keine Treffer. Andere Begriffe versuchen oder vocab/aliases.tsv ergänzen; wörtlich: rg -i '<begriff>' fulltext/")
+        return
+    for kind, ref, src, path, title, snip, _ in rows:
+        head = f"[{kind}] {ref}" + (f"  {short(title, 110)}" if title else "")
+        print(f"{head}\n    {short(snip, 240)}\n    {path}")
+
+
+def cmd_build(a):
+    build()
+
+
+# ---------- show / claims ----------
+
+def cmd_show(a):
+    if "#" in a.ref:
+        for c in all_claims():
+            if c.get("claim_id") == a.ref:
+                c = {k: v for k, v in c.items() if not k.startswith("_") or k == "_superseded"}
+                print(json.dumps(c, ensure_ascii=False, indent=2))
+                return
+        sys.exit("Claim nicht gefunden")
+    p = PAPERS / f"{a.ref}.md"
+    if not p.exists():
+        sys.exit("Karte nicht gefunden")
+    print(p.read_text(encoding="utf-8"))
+    n = sum(1 for c in live_claims() if c.get("source_id") == a.ref)
+    m = manifest().get(a.ref, {})
+    print(f"--- {n} gültige Claims in claims/{a.ref}.jsonl | Manifest: {json.dumps(m, ensure_ascii=False)}")
+
+
+def filter_claims(a):
+    out = []
+    for c in live_claims():
+        sc = c.get("scope") or {}
+        if a.source and c.get("source_id") != a.source:
+            continue
+        if a.topic and a.topic not in (c.get("topics") or []):
+            continue
+        if a.entity and a.entity not in (c.get("entities") or []):
+            continue
+        if a.level and c.get("level") != a.level:
+            continue
+        if a.era and sc.get("era") != a.era:
+            continue
+        if a.evidence and c.get("evidence_type") != a.evidence:
+            continue
+        if a.stance and c.get("stance") != a.stance:
+            continue
+        if a.origin and c.get("claim_origin") != a.origin:
+            continue
+        if a.numeric and c.get("value") in (None, ""):
+            continue
+        out.append(c)
+    return out
+
+
+def cmd_claims(a):
+    res = filter_claims(a)
+    for c in res[: a.limit]:
+        print(claim_line(c))
+    print(f"{len(res)} Claims" + (f", gezeigt {a.limit} (--limit erhöhen oder enger filtern)" if len(res) > a.limit else ""))
+
+
+# ---------- Auswertung über Quellen hinweg ----------
+
+def cmd_hypo(a):
+    """Bilanz je Hypothese: was stützt, was schwächt. Gegenbelege stehen zuerst."""
+    names = {r[0]: (r[1] if len(r) > 1 else "") for r in read_tsv(VOCAB / "hypotheses.tsv")}
+    wanted = [a.hypothesis] if a.hypothesis else sorted(names)
+    claims = live_claims()
+    for h in wanted:
+        rows = defaultdict(list)
+        for c in claims:
+            for b in c.get("bears_on") or []:
+                if b.get("hypothesis") == h:
+                    rows[b.get("direction")].append((c, b.get("why", "")))
+        print(f"== {h}: {names.get(h, '')}")
+        print(f"   schwächt: {len(rows['weakens'])} | stützt: {len(rows['supports'])} | neutral: {len(rows['neutral'])}"
+              f" | Quellen: {len({c['source_id'] for d in rows.values() for c, _ in d})}")
+        if a.hypothesis:
+            for direction, label in (("weakens", "SCHWÄCHT"), ("supports", "STÜTZT"), ("neutral", "NEUTRAL")):
+                for c, why in rows[direction][: a.limit]:
+                    print(f"  {label}  {claim_line(c)}" + (f"\n    Warum: {short(why, 200)}" if why else ""))
+            indep = {c["source_id"] for c, _ in rows["supports"] if not c["source_id"].startswith(a.own_prefix)} if a.own_prefix else None
+            if indep is not None:
+                print(f"   Stützende Quellen außerhalb '{a.own_prefix}*': {len(indep)}")
+
+
+def cmd_cross(a):
+    """Kandidaten für Entdeckungen über mehrere Quellen. Kandidaten, keine Befunde: beide Stellen im Original lesen."""
+    claims = live_claims()
+    if a.mode == "tension":
+        focus = [c for c in claims if not a.new or c["source_id"] == a.new]
+        pairs = []
+        for c1 in focus:
+            for c2 in claims:
+                if c1["source_id"] == c2["source_id"] or (not a.new and c1["claim_id"] >= c2["claim_id"]):
+                    continue
+                ents = set(c1.get("entities") or []) & set(c2.get("entities") or [])
+                tops = set(c1.get("topics") or []) & set(c2.get("topics") or [])
+                if not ents or not tops:
+                    continue
+                reasons = []
+                e1, e2 = (c1.get("scope") or {}).get("era"), (c2.get("scope") or {}).get("era")
+                if {e1, e2} & {"prebiotic", "pre_LUCA"} and "present_day" in {e1, e2}:
+                    reasons.append(f"Zeitebene {e1} gegen {e2}")
+                if c1.get("level") != c2.get("level"):
+                    reasons.append(f"Ebene {c1.get('level')} gegen {c2.get('level')}")
+                for x, y in ((c1, c2), (c2, c1)):
+                    if x.get("target_id") == y["claim_id"] and x.get("stance") in ("contradicts", "fails_to_replicate", "qualifies"):
+                        reasons.append(f"ausdrücklich: {x['stance']}")
+                d1 = {b["hypothesis"]: b["direction"] for b in c1.get("bears_on") or []}
+                d2 = {b["hypothesis"]: b["direction"] for b in c2.get("bears_on") or []}
+                for h in set(d1) & set(d2):
+                    if {d1[h], d2[h]} == {"supports", "weakens"}:
+                        reasons.append(f"entgegengesetzt zu {h}")
+                if c1.get("value") not in (None, "") and c2.get("value") not in (None, "") and c1.get("unit") == c2.get("unit"):
+                    reasons.append("zwei Zahlen gleicher Einheit")
+                if reasons:
+                    pairs.append((len(reasons) * 10 + len(ents) + len(tops), reasons, c1, c2, ents | tops))
+        pairs.sort(key=lambda x: -x[0])
+        for score, reasons, c1, c2, shared in pairs[: a.limit]:
+            print(f"-- {'; '.join(reasons)} | gemeinsam: {', '.join(sorted(shared))}\n  A {claim_line(c1)}\n  B {claim_line(c2)}")
+        print(f"{len(pairs)} Kandidatenpaare" + (f", gezeigt {a.limit}" if len(pairs) > a.limit else ""))
+    elif a.mode == "bridge":
+        # Swanson-Muster: A und C stehen nie in derselben Quelle, sind aber über B in verschiedenen Quellen verbunden.
+        by_source = defaultdict(set)
+        pair_sources = defaultdict(set)
+        for c in claims:
+            ents = set(c.get("entities") or [])
+            by_source[c["source_id"]] |= ents
+            for x, y in itertools.combinations(sorted(ents), 2):
+                pair_sources[(x, y)].add(c["source_id"])
+        together = set()
+        for ents in by_source.values():
+            together |= set(itertools.combinations(sorted(ents), 2))
+        neighbours = defaultdict(set)
+        for (x, y) in pair_sources:
+            neighbours[x].add(y)
+            neighbours[y].add(x)
+        cands = []
+        for b, ns in neighbours.items():
+            for x, c in itertools.combinations(sorted(ns), 2):
+                if (x, c) in together:
+                    continue
+                s1 = pair_sources[tuple(sorted((x, b)))]
+                s2 = pair_sources[tuple(sorted((b, c)))]
+                if s1 and s2 and s1 != s2:
+                    cands.append((x, c, b, s1, s2))
+        merged = defaultdict(list)
+        for x, c, b, s1, s2 in cands:
+            merged[(x, c)].append((b, s1, s2))
+        ranked = sorted(merged.items(), key=lambda kv: -len(kv[1]))
+        if a.entity:
+            ranked = [r for r in ranked if a.entity in r[0]]
+        for (x, c), via in ranked[: a.limit]:
+            print(f"-- {x}  <?>  {c}   (nie in derselben Quelle; {len(via)} Brücke(n))")
+            for b, s1, s2 in via[:3]:
+                print(f"     über {b}: {', '.join(sorted(s1))}  ||  {', '.join(sorted(s2))}")
+        print(f"{len(ranked)} Brückenkandidaten" + (f", gezeigt {a.limit}" if len(ranked) > a.limit else ""))
+    elif a.mode == "gaps":
+        # Belegungsmatrix Thema x Zeitebene und Thema x Evidenztyp: leere Zellen sind Kandidaten für Lücken.
+        cell = defaultdict(set)
+        for c in claims:
+            if c.get("claim_origin") != "own_result":
+                continue
+            for t in c.get("topics") or []:
+                cell[(t, "era:" + str((c.get("scope") or {}).get("era")))].add(c["source_id"])
+                cell[(t, "ev:" + str(c.get("evidence_type")))].add(c["source_id"])
+        topics = sorted({t for t, _ in cell})
+        cols = ["era:prebiotic", "era:pre_LUCA", "era:present_day", "ev:experiment", "ev:genome_analysis",
+                "ev:simulation", "ev:theory", "ev:own_replication"]
+        print("Quellen mit eigenem Befund je Thema. 0 = Kandidat für eine Lücke (erst nach Literatursuche als Lücke melden).")
+        print("thema".ljust(34) + " ".join(col.split(":")[1][:11].rjust(11) for col in cols))
+        for t in topics:
+            print(t[:33].ljust(34) + " ".join(str(len(cell.get((t, col), ()))).rjust(11) for col in cols))
+
+
+# ---------- status / eval ----------
+
+def write_status():
+    man = manifest()
+    cards = {p.stem for p in PAPERS.glob("*.md")}
+    claims = live_claims()
+    raws = [p for p in RAW.rglob("*") if p.is_file() and p.name != ".gitkeep"] if RAW.exists() else []
+    known_raw = {m.get("raw") for m in man.values()}
+    unreg = [str(p.relative_to(ROOT)) for p in raws if str(p.relative_to(ROOT)) not in known_raw]
+    open_ingest = sorted(set(man) - cards)
+    stale = []
+    per_topic = Counter(t for c in claims for t in c.get("topics") or [])
+    for p in TOPICS.glob("*.md"):
+        meta, _ = parse_card(p)
+        try:
+            seen = int(meta.get("claims_seen", 0))
+        except ValueError:
+            seen = 0
+        if per_topic.get(meta.get("topic", p.stem), 0) > seen:
+            stale.append(f"{p.stem} (+{per_topic[meta.get('topic', p.stem)] - seen} Claims)")
+    findings = [o for _, o, _ in read_jsonl(FINDINGS) if o]
+    lines = [
+        "# Status der Wissensbasis (erzeugt von ./kb build, nicht von Hand ändern)", "",
+        f"- Quellen im Manifest: {len(man)}, davon mit Karte: {len(cards & set(man))}",
+        f"- Gültige Claims: {len(claims)} aus {len({c['source_id'] for c in claims})} Quellen",
+        f"- Rohdateien ohne Manifest-Eintrag: {len(unreg)}" + (": " + ", ".join(unreg[:8]) if unreg else ""),
+        f"- Im Manifest, aber noch nicht ausgewertet: {len(open_ingest)}" + (": " + ", ".join(open_ingest[:12]) if open_ingest else ""),
+        f"- Veraltete Themenseiten: {len(stale)}" + (": " + ", ".join(stale[:8]) if stale else ""),
+        f"- Lücken und Entdeckungen in findings.jsonl: {len(findings)}"
+        + (", offen: " + str(sum(1 for f in findings if f.get('status', 'open') == 'open')) if findings else ""),
+    ]
+    BUILD.mkdir(exist_ok=True)
+    (BUILD / "status.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines)
+
+
+def cmd_status(a):
+    build(quiet=True)
+    print((BUILD / "status.md").read_text(encoding="utf-8"))
+
+
+def cmd_eval(a):
+    qs = [o for _, o, _ in read_jsonl(EVAL / "questions.jsonl") if o]
+    if not qs:
+        print("eval/questions.jsonl ist leer. Format je Zeile: {\"q\": \"…\", \"expect_source\": \"<id>\", \"expect_page\": 3}")
+        return
+    hit5 = hit10 = 0
+    for q in qs:
+        rows = search(q["q"], ["fulltext", "claim"], 10)
+        srcs = [r[2] for r in rows]
+        ok5, ok10 = q["expect_source"] in srcs[:5], q["expect_source"] in srcs
+        hit5 += ok5
+        hit10 += ok10
+        if not ok10:
+            print(f"VERFEHLT: {short(q['q'], 100)}  (erwartet {q['expect_source']})")
+    n = len(qs)
+    print(f"{n} Fragen | richtige Quelle unter den ersten 5: {hit5}/{n} ({100 * hit5 // n} %) | unter den ersten 10: {hit10}/{n} ({100 * hit10 // n} %)")
+
+
+# ---------- main ----------
+
+def main():
+    ap = argparse.ArgumentParser(prog="kb", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("status", help="Bestand, offene Quellen, veraltete Themenseiten"); p.set_defaults(f=cmd_status)
+    p = sub.add_parser("find", help="Stichwortsuche über Karten, Claims, Volltext")
+    p.add_argument("query", nargs="+"); p.add_argument("--kind", help="card,claim,fulltext,topic"); p.add_argument("--limit", type=int, default=10)
+    p.set_defaults(f=cmd_find)
+    p = sub.add_parser("show", help="eine Karte (<id>) oder ein Claim (<id>#c001)"); p.add_argument("ref"); p.set_defaults(f=cmd_show)
+    p = sub.add_parser("claims", help="Claims filtern")
+    for opt in ("source", "topic", "entity", "level", "era", "evidence", "stance", "origin"):
+        p.add_argument(f"--{opt}")
+    p.add_argument("--numeric", action="store_true", help="nur Claims mit Zahl"); p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(f=cmd_claims)
+    p = sub.add_parser("hypo", help="Bilanz je Hypothese: Gegenbelege zuerst")
+    p.add_argument("hypothesis", nargs="?"); p.add_argument("--limit", type=int, default=15)
+    p.add_argument("--own-prefix", default="konecny", help="eigene Arbeiten (zählen nicht als unabhängige Stütze)")
+    p.set_defaults(f=cmd_hypo)
+    p = sub.add_parser("cross", help="Kandidaten über Quellen hinweg: tension, bridge, gaps")
+    p.add_argument("mode", choices=["tension", "bridge", "gaps"]); p.add_argument("--new", help="nur Claims dieser Quelle gegen den Bestand")
+    p.add_argument("--entity"); p.add_argument("--limit", type=int, default=15); p.set_defaults(f=cmd_cross)
+    p = sub.add_parser("convert", help="Text mit Seitenvorschub nach fulltext/<id>.md")
+    p.add_argument("id"); p.add_argument("textfile"); p.add_argument("--first-page", type=int); p.set_defaults(f=cmd_convert)
+    p = sub.add_parser("add", help="Quelle ins Manifest eintragen oder aktualisieren")
+    p.add_argument("id"); p.add_argument("--raw"); p.add_argument("--doi"); p.add_argument("--pmid"); p.add_argument("--access")
+    p.add_argument("--retraction"); p.add_argument("--date"); p.set_defaults(f=cmd_add)
+    p = sub.add_parser("validate", help="Schema, IDs, wörtliche Zitate, Fundstellen, Hashes")
+    p.add_argument("--hook", action="store_true", help="Fehler auf stderr, Exit-Code 2 (für Hooks)"); p.set_defaults(f=cmd_validate)
+    p = sub.add_parser("build", help="Suchindex und build/status.md erneuern"); p.set_defaults(f=cmd_build)
+    p = sub.add_parser("eval", help="Suche gegen eval/questions.jsonl messen"); p.set_defaults(f=cmd_eval)
+
+    a = ap.parse_args()
+    os.chdir(ROOT)
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

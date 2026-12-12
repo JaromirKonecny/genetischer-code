@@ -1,0 +1,12 @@
+# id	Beschreibung. Neue Entitäten nur nach Suche in dieser Datei und in aliases.tsv anlegen.
+standard-genetic-code	Standardcode (Translationstabelle 1)
+antisense-strand	Gegenstrang, komplementärer Strang
+randomized-codes	Ensemble zufällig umgeordneter Vergleichscodes
+silent-mutation	Stille (synonyme) Mutation
+conservative-substitution	Austausch gegen physikochemisch ähnliche Aminosäure
+reading-frame	Leserahmen
+rny-code	RNY-Urcode (Purin, beliebig, Pyrimidin)
+mrna-secondary-structure	Sekundärstruktur der Boten-RNA
+retrovirus	Retroviren (zum Beispiel HIV, SIV)
+polar-requirement	Polar Requirement nach Woese
+pam-matrix	PAM- und Dayhoff-Austauschmatrizen

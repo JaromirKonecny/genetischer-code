@@ -1,0 +1,9 @@
+# id	Aussage	Wessen Hypothese
+H1-doublestrand-adaptation	Der Standardcode ist an gleichzeitige Kodierung auf beiden komplementären Strängen angepasst (historische Ursache).	Konecny et al. 1993
+H1a-doublestrand-property	Der Standardcode hat die Eigenschaft, dass Sense-Antisense-Transformationen ähnliche Aminosäuren ergeben, stärker als Vergleichscodes mit gleicher Punktmutations-Robustheit.	Konecny et al. 1993
+H0-byproduct	Die Doppelstrang-Eigenschaften sind ein Nebenprodukt anderer Eigenschaften (Blockstruktur, Fehlerminimierung). Nullhypothese des Projekts.	Projekt
+H2-rny-commaless	Der Code begann als RNY-Comma-less-Code.	Eigen/Schuster, Shepherd
+H3-error-minimization	Die Codetabelle wurde auf Minimierung von Mutations- und Translationsfehlern selektiert.	Woese; Freeland/Hurst
+H4-stereochemical	Zuordnungen gehen auf direkte Affinität zwischen Aminosäuren und Codons oder Anticodons zurück.	Woese; Yarus
+H5-coevolution	Die Codetabelle spiegelt die Biosynthesewege der Aminosäuren.	Wong
+H6-frozen-accident	Die Zuordnungen sind historisch zufällig und wurden eingefroren.	Crick

@@ -1,0 +1,10 @@
+# id	Beschreibung. Neue Themen nur nach Suche in dieser Datei anlegen.
+doublestrand-coding	Kodierung auf beiden komplementären Strängen (Sense und Antisense)
+code-optimality	Optimalität des Standardcodes relativ zu Vergleichscodes
+error-minimization	Robustheit gegen Punktmutationen und Translationsfehler
+code-origin-theories	Theorien zur Entstehung der Codetabelle (stereochemisch, Koevolution, frozen accident, adaptiv)
+comma-less-code	Comma-less- und RNY-Codes, zirkuläre Codes, Leserahmen-Erhalt
+overlapping-genes	Überlappende Gene und Leserahmen in heutigen Genomen
+rna-structure-coding	Zusammenhang zwischen RNA-Sekundärstruktur und kodiertem Protein
+amino-acid-distances	Maße für Ähnlichkeit von Aminosäuren
+early-translation	Frühe Translation, Urcode, reduzierte Aminosäure-Alphabete
